@@ -1,0 +1,6 @@
+{
+  "name": "Nexa",
+  "description": "Ad-free AI assistant with voice, live conversation, multimodal chat, image studio, custom assistants, and study tools.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

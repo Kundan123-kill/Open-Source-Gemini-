@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <cache-path name="nexa_cache" path="." />
+    <files-path name="nexa_files" path="." />
+</paths>
