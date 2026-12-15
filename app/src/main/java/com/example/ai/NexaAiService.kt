@@ -1,7 +1,10 @@
 package com.example.ai
 
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.util.Base64
 import android.util.Log
+import com.example.BuildConfig
 import com.example.model.Assistant
 import com.example.model.ChatMessage
 import com.example.model.FlashcardItem
@@ -13,41 +16,36 @@ import com.example.model.StudioAspectRatio
 import com.example.model.StudyPack
 import com.example.model.UserSettings
 import com.example.util.AttachmentUtils
-import com.google.firebase.Firebase
-import com.google.firebase.ai.GenerativeModel
-import com.google.firebase.ai.ai
-import com.google.firebase.ai.type.AspectRatio
-import com.google.firebase.ai.type.Content
-import com.google.firebase.ai.type.ImageConfig
-import com.google.firebase.ai.type.ImagePart
-import com.google.firebase.ai.type.QuotaExceededException
-import com.google.firebase.ai.type.RequestTimeoutException
-import com.google.firebase.ai.type.ResponseModality
-import com.google.firebase.ai.type.Schema
-import com.google.firebase.ai.type.ServerException
-import com.google.firebase.ai.type.ThinkingLevel
-import com.google.firebase.ai.type.content
-import com.google.firebase.ai.type.generationConfig
-import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
+import java.io.InputStreamReader
 import java.net.ConnectException
+import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
+import java.net.URL
 import java.net.UnknownHostException
+import javax.net.ssl.HttpsURLConnection
 
 private const val TAG = "NexaAiService"
+private const val GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+private const val PLACEHOLDER_KEY = "MY_GEMINI_API_KEY"
 private const val PRIMARY_TIMEOUT_MS = 25_000L
 private const val FALLBACK_TIMEOUT_MS = 35_000L
 private const val IMAGE_TIMEOUT_MS = 60_000L
 private const val RATE_LIMIT_BACKOFF_MS = 1_200L
+private const val MAX_IMAGE_DIMENSION = 1536
 
-private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
-private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
+private val TRANSIENT_HTTP_STATUS_CODES = setOf(404, 429, 500, 502, 503, 504)
 private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
     "unavailable",
     "overloaded",
@@ -66,118 +64,40 @@ data class PostTurnEnrichment(
     val memoryCategory: String
 )
 
+class MissingGeminiApiKeyException(message: String) : IllegalStateException(message)
+
+class GeminiApiException(
+    val httpCode: Int,
+    val status: String,
+    override val message: String
+) : Exception(message)
+
 class NexaAiService {
 
-    private val fastUtilityModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-3.5-flash-lite",
-            generationConfig = generationConfig {
-                thinkingConfig = thinkingConfig {
-                    thinkingLevel = ThinkingLevel.MINIMAL
-                }
+    private fun resolveGeminiApiKey(): String {
+        val candidates = buildList {
+            add(BuildConfig.Gemini_api_key2)
+            // Fallback lookup if Secrets injected an alternate casing into BuildConfig
+            listOf("Gemini_API_key2", "GEMINI_API_KEY2", "GEMINI_API_KEY").forEach { fieldName ->
+                runCatching {
+                    BuildConfig::class.java.getField(fieldName).get(null) as? String
+                }.getOrNull()?.let { add(it) }
             }
-        )
-    }
-
-    private val enrichmentSchema = Schema.obj(
-        properties = mapOf(
-            "followUps" to Schema.array(
-                items = Schema.string(),
-                description = "2 or 3 short natural follow-up questions or prompts the user might ask next"
-            ),
-            "newMemory" to Schema.string(
-                description = "A concise personal preference, goal, or fact explicitly stated by the user worth remembering, or empty string if none",
-                nullable = true
-            ),
-            "memoryCategory" to Schema.string(
-                description = "Short 1-word category like Style, Work, Goal, or Preference"
+        }
+        val resolved = candidates
+            .map { it.trim() }
+            .firstOrNull { key ->
+                key.isNotBlank() &&
+                    key != PLACEHOLDER_KEY &&
+                    !key.startsWith("YOUR_", ignoreCase = true)
+            }
+        if (resolved.isNullOrBlank()) {
+            throw MissingGeminiApiKeyException(
+                "Gemini API key (Gemini_api_key2) is not configured. Add Gemini_api_key2 in the AI Studio Secrets panel and rebuild."
             )
-        ),
-        optionalProperties = listOf("newMemory")
-    )
-
-    private val primaryEnrichmentModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-3.5-flash-lite",
-            generationConfig = generationConfig {
-                responseMimeType = "application/json"
-                responseSchema = enrichmentSchema
-                maxOutputTokens = 2048
-                thinkingConfig = thinkingConfig {
-                    thinkingLevel = ThinkingLevel.MINIMAL
-                }
-            }
-        )
+        }
+        return resolved
     }
-
-    private val studySchema = Schema.obj(
-        properties = mapOf(
-            "title" to Schema.string(description = "Short descriptive title for this study pack"),
-            "summaryMarkdown" to Schema.string(description = "Clear structured study summary in Markdown with key concepts and bullet points"),
-            "quiz" to Schema.array(
-                items = Schema.obj(
-                    properties = mapOf(
-                        "question" to Schema.string(),
-                        "options" to Schema.array(items = Schema.string()),
-                        "correctIndex" to Schema.integer(description = "0-based index of the correct option"),
-                        "explanation" to Schema.string(description = "Short explanation of why this answer is correct")
-                    )
-                ),
-                description = "5 multiple-choice questions with 4 options each"
-            ),
-            "flashcards" to Schema.array(
-                items = Schema.obj(
-                    properties = mapOf(
-                        "front" to Schema.string(description = "Prompt, term, or question"),
-                        "back" to Schema.string(description = "Concise clear answer or definition")
-                    )
-                ),
-                description = "6 to 8 concise flashcards"
-            )
-        )
-    )
-
-    private val primaryStudyModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-4-hydrogen",
-            generationConfig = generationConfig {
-                responseMimeType = "application/json"
-                responseSchema = studySchema
-                maxOutputTokens = 8192
-                thinkingConfig = thinkingConfig {
-                    thinkingLevel = ThinkingLevel.LOW
-                }
-            }
-        )
-    }
-
-    private val fallbackStudyModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-3.5-flash-lite",
-            generationConfig = generationConfig {
-                responseMimeType = "application/json"
-                responseSchema = studySchema
-                maxOutputTokens = 8192
-                thinkingConfig = thinkingConfig {
-                    thinkingLevel = ThinkingLevel.MINIMAL
-                }
-            }
-        )
-    }
-
-    private fun buildChatModel(
-        modelName: String,
-        level: ThinkingLevel,
-        systemPromptText: String
-    ): GenerativeModel = Firebase.ai.generativeModel(
-        modelName = modelName,
-        generationConfig = generationConfig {
-            thinkingConfig = thinkingConfig {
-                thinkingLevel = level
-            }
-        },
-        systemInstruction = content { text(systemPromptText) }
-    )
 
     private fun buildSystemInstruction(
         settings: UserSettings,
@@ -221,38 +141,39 @@ class NexaAiService {
         onResetStream: () -> Unit = {},
         onChunk: (String) -> Unit
     ): Pair<String, String> {
+        val apiKey = resolveGeminiApiKey()
         val systemPrompt = buildSystemInstruction(settings, assistant, memories, isLiveVoice = false)
-        val historyContents = buildHistoryContents(historyMessages)
-        val userContent = buildMultimodalContent(userPrompt, attachments)
+        val contents = buildContentsArray(
+            historyMessages = historyMessages,
+            userPartPayload = buildMultimodalParts(userPrompt, attachments)
+        )
 
         val (primaryName, primaryLevel, fallbackName, fallbackLevel) = if (modelTier == ModelTier.THINKING) {
-            listOf("gemini-4-hydrogen", ThinkingLevel.LOW, "gemini-3.5-flash-lite", ThinkingLevel.MINIMAL)
+            listOf("gemini-4-hydrogen", "LOW", "gemini-3.5-flash-lite", "MINIMAL")
         } else {
-            listOf("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, "gemini-3.8-flash", ThinkingLevel.LOW)
+            listOf("gemini-3.5-flash-lite", "MINIMAL", "gemini-3.8-flash", "LOW")
         }
 
-        val primary = buildChatModel(primaryName as String, primaryLevel as ThinkingLevel, systemPrompt)
-        val fallback = buildChatModel(fallbackName as String, fallbackLevel as ThinkingLevel, systemPrompt)
-
-        var usedModel = primaryName
+        var usedModel = primaryName as String
         val fullText = runWithFallback(
-            primary = primary,
-            fallback = fallback,
+            primary = primaryName to (primaryLevel as String),
+            fallback = (fallbackName as String) to (fallbackLevel as String),
             onUsingFallback = {
                 usedModel = fallbackName
                 onResetStream()
             }
-        ) { model ->
-            val chat = model.startChat(history = historyContents)
-            val acc = StringBuilder()
-            chat.sendMessageStream(userContent).collect { chunk ->
-                val delta = chunk.text
-                if (!delta.isNullOrEmpty()) {
-                    acc.append(delta)
-                    onChunk(acc.toString())
-                }
-            }
-            acc.toString()
+        ) { (modelName, thinkingLevel) ->
+            val requestBody = buildGenerateRequestBody(
+                contents = contents,
+                systemInstruction = systemPrompt,
+                thinkingLevel = thinkingLevel
+            )
+            streamGenerateContent(
+                apiKey = apiKey,
+                modelName = modelName,
+                requestBody = requestBody,
+                onAccumulated = onChunk
+            )
         }
         return fullText to usedModel
     }
@@ -265,23 +186,30 @@ class NexaAiService {
         assistant: Assistant?,
         memories: List<MemoryItem>
     ): String {
+        val apiKey = resolveGeminiApiKey()
         val systemPrompt = buildSystemInstruction(settings, assistant, memories, isLiveVoice = true)
-        val primary = buildChatModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, systemPrompt)
-        val fallback = buildChatModel("gemini-3.8-flash", ThinkingLevel.LOW, systemPrompt)
-        val historyContents = buildHistoryContents(historyMessages.takeLast(12))
-        val userContent = content("user") {
+        val userParts = JSONArray().apply {
             if (cameraFrame != null) {
-                image(cameraFrame)
+                put(bitmapToInlineDataPart(cameraFrame))
             }
-            text(spokenPrompt)
+            put(JSONObject().put("text", spokenPrompt))
         }
+        val contents = buildContentsArray(
+            historyMessages = historyMessages.takeLast(12),
+            userPartPayload = userParts
+        )
+
         return runWithFallback(
-            primary = primary,
-            fallback = fallback
-        ) { model ->
-            val chat = model.startChat(history = historyContents)
-            val response = chat.sendMessage(userContent)
-            response.text.orEmpty().trim()
+            primary = "gemini-3.5-flash-lite" to "MINIMAL",
+            fallback = "gemini-3.8-flash" to "LOW"
+        ) { (modelName, thinkingLevel) ->
+            val requestBody = buildGenerateRequestBody(
+                contents = contents,
+                systemInstruction = systemPrompt,
+                thinkingLevel = thinkingLevel
+            )
+            val responseJson = postGenerateContent(apiKey, modelName, requestBody, readTimeoutMs = 30_000)
+            extractTextFromResponse(responseJson).trim()
         }
     }
 
@@ -291,19 +219,55 @@ class NexaAiService {
         memoryEnabled: Boolean
     ): PostTurnEnrichment {
         return try {
+            val apiKey = resolveGeminiApiKey()
             val prompt = """
                 Based on this conversation turn, provide 2-3 short follow-up prompts and optionally extract ONE durable user preference if the user explicitly shared a personal preference, role, or style instruction.
                 Memory enabled: $memoryEnabled
                 User: ${userPrompt.take(800)}
                 Assistant: ${modelReply.take(1200)}
             """.trimIndent()
-            val buffer = StringBuilder()
-            withTimeout(15_000L) {
-                primaryEnrichmentModel.generateContentStream(prompt).collect { chunk ->
-                    buffer.append(chunk.text.orEmpty())
-                }
+
+            val schema = JSONObject().apply {
+                put("type", "OBJECT")
+                put("properties", JSONObject().apply {
+                    put("followUps", JSONObject().apply {
+                        put("type", "ARRAY")
+                        put("items", JSONObject().put("type", "STRING"))
+                        put("description", "2 or 3 short natural follow-up questions or prompts the user might ask next")
+                    })
+                    put("newMemory", JSONObject().apply {
+                        put("type", "STRING")
+                        put("nullable", true)
+                        put("description", "A concise personal preference, goal, or fact explicitly stated by the user worth remembering, or empty string if none")
+                    })
+                    put("memoryCategory", JSONObject().apply {
+                        put("type", "STRING")
+                        put("description", "Short 1-word category like Style, Work, Goal, or Preference")
+                    })
+                })
+                put("required", JSONArray().put("followUps").put("memoryCategory"))
             }
-            val json = JSONObject(buffer.toString())
+
+            val contents = JSONArray().put(
+                JSONObject().apply {
+                    put("role", "user")
+                    put("parts", JSONArray().put(JSONObject().put("text", prompt)))
+                }
+            )
+            val body = buildGenerateRequestBody(
+                contents = contents,
+                systemInstruction = null,
+                thinkingLevel = "MINIMAL",
+                maxOutputTokens = 2048,
+                responseMimeType = "application/json",
+                responseSchema = schema
+            )
+
+            val rawJson = withTimeout(15_000L) {
+                val resp = postGenerateContent(apiKey, "gemini-3.5-flash-lite", body, readTimeoutMs = 15_000)
+                extractTextFromResponse(resp)
+            }
+            val json = JSONObject(rawJson)
             val followUpsArr = json.optJSONArray("followUps")
             val followUps = if (followUpsArr != null) {
                 (0 until followUpsArr.length()).mapNotNull {
@@ -325,12 +289,32 @@ class NexaAiService {
 
     suspend fun generateChatTitle(firstPrompt: String): String {
         return try {
-            val response = withTimeout(10_000L) {
-                fastUtilityModel.generateContent(
-                    "Summarize this user request into a crisp 3 to 5 word title without quotes or punctuation:\n${firstPrompt.take(400)}"
-                )
+            val apiKey = resolveGeminiApiKey()
+            val contents = JSONArray().put(
+                JSONObject().apply {
+                    put("role", "user")
+                    put(
+                        "parts",
+                        JSONArray().put(
+                            JSONObject().put(
+                                "text",
+                                "Summarize this user request into a crisp 3 to 5 word title without quotes or punctuation:\n${firstPrompt.take(400)}"
+                            )
+                        )
+                    )
+                }
+            )
+            val body = buildGenerateRequestBody(
+                contents = contents,
+                systemInstruction = null,
+                thinkingLevel = "MINIMAL",
+                maxOutputTokens = 64
+            )
+            val title = withTimeout(10_000L) {
+                val resp = postGenerateContent(apiKey, "gemini-3.5-flash-lite", body, readTimeoutMs = 10_000)
+                extractTextFromResponse(resp)
             }
-            response.text.orEmpty().trim().replace("\"", "").take(60).ifBlank {
+            title.trim().replace("\"", "").take(60).ifBlank {
                 firstPrompt.trim().take(40)
             }
         } catch (e: CancellationException) {
@@ -345,37 +329,47 @@ class NexaAiService {
         aspectRatio: StudioAspectRatio,
         referenceBitmaps: List<Bitmap>
     ): Bitmap {
-        val sdkAspect = when (aspectRatio) {
-            StudioAspectRatio.SQUARE -> AspectRatio.SQUARE_1x1
-            StudioAspectRatio.PORTRAIT_4_5 -> AspectRatio.PORTRAIT_3x4
-            StudioAspectRatio.LANDSCAPE_16_9 -> AspectRatio.LANDSCAPE_16x9
-            StudioAspectRatio.PORTRAIT_9_16 -> AspectRatio.PORTRAIT_9x16
+        val apiKey = resolveGeminiApiKey()
+        val apiAspect = when (aspectRatio) {
+            StudioAspectRatio.SQUARE -> "1:1"
+            StudioAspectRatio.PORTRAIT_4_5 -> "3:4"
+            StudioAspectRatio.LANDSCAPE_16_9 -> "16:9"
+            StudioAspectRatio.PORTRAIT_9_16 -> "9:16"
         }
-        val config = generationConfig {
-            responseModalities = listOf(ResponseModality.IMAGE)
-            imageConfig = ImageConfig.builder()
-                .setAspectRatio(sdkAspect)
-                .build()
-        }
-        val model = Firebase.ai.generativeModel(
-            modelName = "gemini-nano-banana-2.1",
-            generationConfig = config
-        )
-        return withTimeout(IMAGE_TIMEOUT_MS) {
-            val response = if (referenceBitmaps.isEmpty()) {
-                model.generateContent(prompt)
-            } else {
-                model.generateContent(
-                    content {
-                        referenceBitmaps.take(4).forEach { image(it) }
-                        text(prompt)
-                    }
-                )
+
+        val parts = JSONArray().apply {
+            referenceBitmaps.take(4).forEach { bmp ->
+                put(bitmapToInlineDataPart(bmp))
             }
-            val imagePart = response.candidates.firstOrNull()
-                ?.content?.parts?.filterIsInstance<ImagePart>()
-                ?.firstOrNull()
-            imagePart?.image ?: throw IllegalStateException("No image was returned by the model.")
+            put(JSONObject().put("text", prompt))
+        }
+        val contents = JSONArray().put(
+            JSONObject().apply {
+                put("role", "user")
+                put("parts", parts)
+            }
+        )
+        val genConfig = JSONObject().apply {
+            put("responseModalities", JSONArray().put("IMAGE"))
+            put("imageConfig", JSONObject().put("aspectRatio", apiAspect))
+        }
+        val body = JSONObject().apply {
+            put("contents", contents)
+            put("generationConfig", genConfig)
+        }
+
+        return withTimeout(IMAGE_TIMEOUT_MS) {
+            val responseJson = try {
+                postGenerateContent(apiKey, "gemini-nano-banana-2.1", body, readTimeoutMs = 55_000)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!isTransientAiFailure(e)) throw e
+                Log.w(TAG, "Primary image model failed transiently; falling back to gemini-3.1-flash-lite-image", e)
+                postGenerateContent(apiKey, "gemini-3.1-flash-lite-image", body, readTimeoutMs = 55_000)
+            }
+            extractBitmapFromResponse(responseJson)
+                ?: throw IllegalStateException("No image was returned by the model.")
         }
     }
 
@@ -383,31 +377,112 @@ class NexaAiService {
         notesText: String,
         attachments: List<PendingAttachment>
     ): StudyPack {
-        val promptContent = content {
-            text(
-                "Create a comprehensive study pack from these materials. " +
-                    "Produce a clear Markdown summary, 5 multiple-choice questions (4 options each), and 6-8 concise flashcards.\n\n" +
-                    notesText.take(14000)
+        val apiKey = resolveGeminiApiKey()
+        val parts = JSONArray().apply {
+            put(
+                JSONObject().put(
+                    "text",
+                    "Create a comprehensive study pack from these materials. " +
+                        "Produce a clear Markdown summary, 5 multiple-choice questions (4 options each), and 6-8 concise flashcards.\n\n" +
+                        notesText.take(14000)
+                )
             )
             attachments.forEach { att ->
                 if (att.isImage) {
                     AttachmentUtils.loadBitmapFromPath(att.localPath)?.let { bmp ->
-                        image(bmp)
+                        put(bitmapToInlineDataPart(bmp))
                     }
                 } else if (!att.extractedText.isNullOrBlank()) {
-                    text("\n--- Attached Document: ${att.name} ---\n${att.extractedText.take(12000)}")
+                    put(
+                        JSONObject().put(
+                            "text",
+                            "\n--- Attached Document: ${att.name} ---\n${att.extractedText.take(12000)}"
+                        )
+                    )
                 }
             }
         }
-        val jsonString = runWithFallback(
-            primary = primaryStudyModel,
-            fallback = fallbackStudyModel
-        ) { model ->
-            val buffer = StringBuilder()
-            model.generateContentStream(promptContent).collect { chunk ->
-                buffer.append(chunk.text.orEmpty())
+        val contents = JSONArray().put(
+            JSONObject().apply {
+                put("role", "user")
+                put("parts", parts)
             }
-            buffer.toString()
+        )
+
+        val studySchema = JSONObject().apply {
+            put("type", "OBJECT")
+            put("properties", JSONObject().apply {
+                put("title", JSONObject().apply {
+                    put("type", "STRING")
+                    put("description", "Short descriptive title for this study pack")
+                })
+                put("summaryMarkdown", JSONObject().apply {
+                    put("type", "STRING")
+                    put("description", "Clear structured study summary in Markdown with key concepts and bullet points")
+                })
+                put("quiz", JSONObject().apply {
+                    put("type", "ARRAY")
+                    put("description", "5 multiple-choice questions with 4 options each")
+                    put("items", JSONObject().apply {
+                        put("type", "OBJECT")
+                        put("properties", JSONObject().apply {
+                            put("question", JSONObject().put("type", "STRING"))
+                            put("options", JSONObject().apply {
+                                put("type", "ARRAY")
+                                put("items", JSONObject().put("type", "STRING"))
+                            })
+                            put("correctIndex", JSONObject().apply {
+                                put("type", "INTEGER")
+                                put("description", "0-based index of the correct option")
+                            })
+                            put("explanation", JSONObject().apply {
+                                put("type", "STRING")
+                                put("description", "Short explanation of why this answer is correct")
+                            })
+                        })
+                        put("required", JSONArray().put("question").put("options").put("correctIndex").put("explanation"))
+                    })
+                })
+                put("flashcards", JSONObject().apply {
+                    put("type", "ARRAY")
+                    put("description", "6 to 8 concise flashcards")
+                    put("items", JSONObject().apply {
+                        put("type", "OBJECT")
+                        put("properties", JSONObject().apply {
+                            put("front", JSONObject().apply {
+                                put("type", "STRING")
+                                put("description", "Prompt, term, or question")
+                            })
+                            put("back", JSONObject().apply {
+                                put("type", "STRING")
+                                put("description", "Concise clear answer or definition")
+                            })
+                        })
+                        put("required", JSONArray().put("front").put("back"))
+                    })
+                })
+            })
+            put("required", JSONArray().put("title").put("summaryMarkdown").put("quiz").put("flashcards"))
+        }
+
+        val jsonString = runWithFallback(
+            primary = "gemini-4-hydrogen" to "LOW",
+            fallback = "gemini-3.5-flash-lite" to "MINIMAL"
+        ) { (modelName, thinkingLevel) ->
+            val body = buildGenerateRequestBody(
+                contents = contents,
+                systemInstruction = null,
+                thinkingLevel = thinkingLevel,
+                maxOutputTokens = 8192,
+                responseMimeType = "application/json",
+                responseSchema = studySchema
+            )
+            streamGenerateContent(
+                apiKey = apiKey,
+                modelName = modelName,
+                requestBody = body,
+                onAccumulated = {}
+            )
         }
         if (jsonString.isBlank()) {
             throw IllegalStateException("Study generator returned an empty response.")
@@ -452,13 +527,15 @@ class NexaAiService {
         )
     }
 
-    private fun buildHistoryContents(messages: List<ChatMessage>): List<Content> {
+    private fun buildContentsArray(
+        historyMessages: List<ChatMessage>,
+        userPartPayload: JSONArray
+    ): JSONArray {
         val normalized = mutableListOf<Pair<String, String>>()
-        for (msg in messages.takeLast(24)) {
+        for (msg in historyMessages.takeLast(24)) {
             val role = if (msg.role == "model") "model" else "user"
             val text = msg.content.ifBlank { "[Attachment]" }
             if (normalized.isEmpty() && role == "model") {
-                // Gemini chat history must start with a user turn.
                 continue
             }
             val last = normalized.lastOrNull()
@@ -468,24 +545,38 @@ class NexaAiService {
                 normalized.add(role to text)
             }
         }
-        // Remove trailing unanswered user turn so the upcoming sendMessageStream starts cleanly.
         if (normalized.lastOrNull()?.first == "user") {
             normalized.removeAt(normalized.lastIndex)
         }
-        return normalized.map { (role, text) ->
-            content(role) { text(text) }
+
+        val contents = JSONArray()
+        for ((role, text) in normalized) {
+            contents.put(
+                JSONObject().apply {
+                    put("role", role)
+                    put("parts", JSONArray().put(JSONObject().put("text", text)))
+                }
+            )
         }
+        contents.put(
+            JSONObject().apply {
+                put("role", "user")
+                put("parts", userPartPayload)
+            }
+        )
+        return contents
     }
 
-    private fun buildMultimodalContent(
+    private fun buildMultimodalParts(
         userPrompt: String,
         attachments: List<PendingAttachment>
-    ): Content = content("user") {
+    ): JSONArray {
+        val parts = JSONArray()
         val docTextBuilder = StringBuilder()
         attachments.forEach { att ->
             if (att.isImage) {
                 AttachmentUtils.loadBitmapFromPath(att.localPath)?.let { bmp ->
-                    image(bmp)
+                    parts.put(bitmapToInlineDataPart(bmp))
                 }
             } else if (!att.extractedText.isNullOrBlank()) {
                 docTextBuilder.append("\n\n[Attached File: ${att.name}]\n")
@@ -498,11 +589,214 @@ class NexaAiService {
                 append(docTextBuilder.toString())
             }
         }
-        text(combined.ifBlank { "Please describe or analyze the attached items." })
+        parts.put(JSONObject().put("text", combined.ifBlank { "Please describe or analyze the attached items." }))
+        return parts
+    }
+
+    private fun bitmapToInlineDataPart(bitmap: Bitmap): JSONObject {
+        val scaled = scaleDownIfNeeded(bitmap, MAX_IMAGE_DIMENSION)
+        val out = ByteArrayOutputStream()
+        scaled.compress(Bitmap.CompressFormat.JPEG, 85, out)
+        val base64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+        return JSONObject().put(
+            "inlineData",
+            JSONObject().apply {
+                put("mimeType", "image/jpeg")
+                put("data", base64)
+            }
+        )
+    }
+
+    private fun scaleDownIfNeeded(bitmap: Bitmap, maxDim: Int): Bitmap {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w <= maxDim && h <= maxDim) return bitmap
+        val ratio = maxDim.toFloat() / maxOf(w, h).toFloat()
+        val targetW = (w * ratio).toInt().coerceAtLeast(1)
+        val targetH = (h * ratio).toInt().coerceAtLeast(1)
+        return Bitmap.createScaledBitmap(bitmap, targetW, targetH, true)
+    }
+
+    private fun buildGenerateRequestBody(
+        contents: JSONArray,
+        systemInstruction: String?,
+        thinkingLevel: String,
+        maxOutputTokens: Int? = null,
+        responseMimeType: String? = null,
+        responseSchema: JSONObject? = null
+    ): JSONObject = JSONObject().apply {
+        if (!systemInstruction.isNullOrBlank()) {
+            put(
+                "systemInstruction",
+                JSONObject().put(
+                    "parts",
+                    JSONArray().put(JSONObject().put("text", systemInstruction))
+                )
+            )
+        }
+        put("contents", contents)
+        put(
+            "generationConfig",
+            JSONObject().apply {
+                put("thinkingConfig", JSONObject().put("thinkingLevel", thinkingLevel))
+                if (maxOutputTokens != null) put("maxOutputTokens", maxOutputTokens)
+                if (!responseMimeType.isNullOrBlank()) put("responseMimeType", responseMimeType)
+                if (responseSchema != null) put("responseSchema", responseSchema)
+            }
+        )
+    }
+
+    private suspend fun streamGenerateContent(
+        apiKey: String,
+        modelName: String,
+        requestBody: JSONObject,
+        onAccumulated: (String) -> Unit
+    ): String = withContext(Dispatchers.IO) {
+        val url = URL("$GEMINI_API_BASE/$modelName:streamGenerateContent?alt=sse")
+        val conn = (url.openConnection() as HttpsURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 15_000
+            readTimeout = 45_000
+            doInput = true
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            setRequestProperty("Accept", "text/event-stream")
+            setRequestProperty("x-goog-api-key", apiKey)
+        }
+        try {
+            conn.outputStream.use { os ->
+                os.write(requestBody.toString().toByteArray(Charsets.UTF_8))
+                os.flush()
+            }
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                throw parseApiError(conn, code)
+            }
+
+            val accumulated = StringBuilder()
+            val eventData = StringBuilder()
+            BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val line = reader.readLine() ?: break
+                    if (line.isBlank()) {
+                        if (eventData.isNotEmpty()) {
+                            processSsePayload(eventData.toString(), accumulated, onAccumulated)
+                            eventData.setLength(0)
+                        }
+                    } else if (line.startsWith("data:")) {
+                        val payload = line.removePrefix("data:").trimStart()
+                        if (eventData.isNotEmpty()) eventData.append('\n')
+                        eventData.append(payload)
+                    }
+                }
+                if (eventData.isNotEmpty()) {
+                    processSsePayload(eventData.toString(), accumulated, onAccumulated)
+                }
+            }
+            accumulated.toString()
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun processSsePayload(
+        payload: String,
+        accumulated: StringBuilder,
+        onAccumulated: (String) -> Unit
+    ) {
+        val trimmed = payload.trim()
+        if (trimmed.isEmpty() || trimmed == "[DONE]") return
+        val json = JSONObject(trimmed)
+        val delta = extractTextFromResponse(json)
+        if (delta.isNotEmpty()) {
+            accumulated.append(delta)
+            onAccumulated(accumulated.toString())
+        }
+    }
+
+    private suspend fun postGenerateContent(
+        apiKey: String,
+        modelName: String,
+        requestBody: JSONObject,
+        readTimeoutMs: Int
+    ): JSONObject = withContext(Dispatchers.IO) {
+        val url = URL("$GEMINI_API_BASE/$modelName:generateContent")
+        val conn = (url.openConnection() as HttpsURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 15_000
+            readTimeout = readTimeoutMs
+            doInput = true
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            setRequestProperty("x-goog-api-key", apiKey)
+        }
+        try {
+            conn.outputStream.use { os ->
+                os.write(requestBody.toString().toByteArray(Charsets.UTF_8))
+                os.flush()
+            }
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                throw parseApiError(conn, code)
+            }
+            val bodyStr = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            JSONObject(bodyStr)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun parseApiError(conn: HttpURLConnection, code: Int): GeminiApiException {
+        val raw = runCatching {
+            val stream = conn.errorStream ?: conn.inputStream
+            stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+        }.getOrDefault("")
+        val errObj = runCatching { JSONObject(raw).optJSONObject("error") }.getOrNull()
+        val status = errObj?.optString("status").orEmpty()
+        val msg = errObj?.optString("message").orEmpty().ifBlank {
+            raw.take(300).ifBlank { "HTTP $code error from Gemini API" }
+        }
+        return GeminiApiException(httpCode = code, status = status, message = msg)
+    }
+
+    private fun extractTextFromResponse(responseJson: JSONObject): String {
+        val candidates = responseJson.optJSONArray("candidates") ?: return ""
+        val parts = candidates.optJSONObject(0)
+            ?.optJSONObject("content")
+            ?.optJSONArray("parts")
+            ?: return ""
+        val sb = StringBuilder()
+        for (i in 0 until parts.length()) {
+            val part = parts.optJSONObject(i) ?: continue
+            if (part.optBoolean("thought", false)) continue
+            val text = part.optString("text", "")
+            if (text.isNotEmpty()) sb.append(text)
+        }
+        return sb.toString()
+    }
+
+    private fun extractBitmapFromResponse(responseJson: JSONObject): Bitmap? {
+        val candidates = responseJson.optJSONArray("candidates") ?: return null
+        val parts = candidates.optJSONObject(0)
+            ?.optJSONObject("content")
+            ?.optJSONArray("parts")
+            ?: return null
+        for (i in 0 until parts.length()) {
+            val part = parts.optJSONObject(i) ?: continue
+            val inlineData = part.optJSONObject("inlineData") ?: part.optJSONObject("inline_data") ?: continue
+            val b64 = inlineData.optString("data", "")
+            if (b64.isNotBlank()) {
+                val bytes = Base64.decode(b64, Base64.DEFAULT)
+                val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                if (bmp != null) return bmp
+            }
+        }
+        return null
     }
 
     private fun isRateLimitError(e: Exception): Boolean {
-        if (e is QuotaExceededException) return true
+        if (e is GeminiApiException && e.httpCode == 429) return true
         val message = e.message.orEmpty().lowercase()
         return "429" in message ||
             "resource_exhausted" in message ||
@@ -512,38 +806,35 @@ class NexaAiService {
     }
 
     private fun isTransientAiFailure(e: Exception): Boolean {
-        if (e is RequestTimeoutException || e is QuotaExceededException) {
-            return true
-        }
-        if (e is ServerException) {
-            val message = e.message.orEmpty().lowercase()
-            if ("app check" in message || "appcheck" in message || "attestation" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
+        if (e is GeminiApiException) {
+            val lower = "${e.status} ${e.message}".lowercase()
+            if ("api key" in lower || "api_key" in lower || "permission_denied" in lower || e.httpCode == 400 || e.httpCode == 401 || e.httpCode == 403) {
                 return false
             }
-            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
-                TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
+            return e.httpCode in TRANSIENT_HTTP_STATUS_CODES ||
+                TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in lower }
         }
-        return false
+        return e is SocketTimeoutException
     }
 
     private suspend fun <T> runWithFallback(
-        primary: GenerativeModel,
-        fallback: GenerativeModel,
+        primary: Pair<String, String>,
+        fallback: Pair<String, String>,
         onUsingFallback: () -> Unit = {},
-        block: suspend (GenerativeModel) -> T
+        block: suspend (Pair<String, String>) -> T
     ): T {
         try {
             return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; falling back", e)
+            Log.w(TAG, "Primary model (${primary.first}) timed out after ${PRIMARY_TIMEOUT_MS}ms; falling back", e)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             if (!isTransientAiFailure(e)) {
                 throw e
             }
-            Log.w(TAG, "Primary model hit transient error; falling back", e)
+            Log.w(TAG, "Primary model (${primary.first}) hit transient error; falling back", e)
             if (isRateLimitError(e)) {
                 delay(RATE_LIMIT_BACKOFF_MS)
             }
@@ -555,15 +846,31 @@ class NexaAiService {
     companion object {
         fun formatAiError(error: Throwable, fallback: String): String {
             val chain = generateSequence(error) { it.cause }.toList()
+            val missingKey = chain.filterIsInstance<MissingGeminiApiKeyException>().firstOrNull()
+            if (missingKey != null) {
+                return missingKey.message ?: "Gemini_api_key2 is missing in AI Studio Secrets."
+            }
+
+            val apiErr = chain.filterIsInstance<GeminiApiException>().firstOrNull()
             val combinedMessage = chain.mapNotNull { it.message }.joinToString(" | ")
             val lower = combinedMessage.lowercase()
 
-            if ("app check" in lower || "appcheck" in lower || "attestation" in lower || Regex("\\b403\\b").containsMatchIn(lower)) {
-                val detail = error.localizedMessage?.takeIf { it.isNotBlank() } ?: "HTTP 403"
-                return "Firebase App Check verification failed ($detail). If running a debug APK outside AI Studio, add the device's App Check debug token from Logcat in Firebase Console > App Check, or test a Release build."
+            if (apiErr != null) {
+                if ("api key" in lower || "api_key_invalid" in lower || apiErr.httpCode == 401 || apiErr.httpCode == 403) {
+                    return "Gemini API key (Gemini_api_key2) was rejected (${apiErr.message}). Verify the key in AI Studio Secrets."
+                }
+                if (apiErr.httpCode == 429 || "resource_exhausted" in lower || "quota" in lower || "rate limit" in lower) {
+                    return "Gemini free-tier rate limit or quota reached. Please wait a few seconds and tap Retry."
+                }
+                if ("billing" in lower || "blaze" in lower) {
+                    return "This Gemini feature requires billing to be enabled on your Google AI Studio API key."
+                }
+                if (apiErr.httpCode == 404) {
+                    return "Selected Gemini model was not found for your API key (${apiErr.message})."
+                }
             }
-            if (chain.any { it is QuotaExceededException } ||
-                Regex("\\b429\\b").containsMatchIn(lower) ||
+
+            if (Regex("\\b429\\b").containsMatchIn(lower) ||
                 "resource_exhausted" in lower ||
                 "resource exhausted" in lower ||
                 "rate limit" in lower ||
@@ -572,11 +879,8 @@ class NexaAiService {
             ) {
                 return "Gemini free-tier rate limit or quota reached. Please wait a few seconds and tap Retry."
             }
-            if ("billing" in lower || "blaze" in lower) {
-                return "This Gemini feature requires the Firebase Blaze (pay-as-you-go) plan on your Firebase project."
-            }
             if (error is TimeoutCancellationException ||
-                chain.any { it is RequestTimeoutException || it is SocketTimeoutException } ||
+                chain.any { it is SocketTimeoutException } ||
                 "deadline exceeded" in lower
             ) {
                 return "Request timed out. Check your connection and tap Retry."
