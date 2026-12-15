@@ -190,6 +190,8 @@ class NexaViewModel(
 
     private var activeGenerationJob: Job? = null
     private var defaultModelApplied = false
+    private var lastFailedPrompt: String? = null
+    private var lastFailedAttachments: List<PendingAttachment> = emptyList()
 
     init {
         viewModelScope.launch {
@@ -310,16 +312,57 @@ class NexaViewModel(
         _pendingAttachments.value = emptyList()
         _chatError.value = null
 
+        launchGeneration(
+            rawText = rawText,
+            attachments = attachments,
+            existingMessages = activeMessages.value,
+            reuseExistingLastUserMessage = false
+        )
+    }
+
+    fun retryLastMessage() {
+        if (_isGenerating.value) return
+        _chatError.value = null
+        val messages = activeMessages.value
+        val lastMessage = messages.lastOrNull()
+        if (lastMessage != null && lastMessage.role == "user") {
+            launchGeneration(
+                rawText = lastMessage.content,
+                attachments = lastFailedAttachments,
+                existingMessages = messages.dropLast(1),
+                reuseExistingLastUserMessage = true
+            )
+        } else {
+            val savedPrompt = lastFailedPrompt
+            if (!savedPrompt.isNullOrBlank() || lastFailedAttachments.isNotEmpty()) {
+                launchGeneration(
+                    rawText = savedPrompt.orEmpty(),
+                    attachments = lastFailedAttachments,
+                    existingMessages = messages,
+                    reuseExistingLastUserMessage = false
+                )
+            }
+        }
+    }
+
+    private fun launchGeneration(
+        rawText: String,
+        attachments: List<PendingAttachment>,
+        existingMessages: List<ChatMessage>,
+        reuseExistingLastUserMessage: Boolean,
+        beforePersist: (suspend () -> Unit)? = null
+    ) {
         val tier = _selectedModelTier.value
         val currentSettings = settings.value
         val assistant = _activeAssistant.value
         val currentMemories = memories.value
-        val existingMessages = activeMessages.value
 
         activeGenerationJob = viewModelScope.launch {
             _isGenerating.value = true
             _streamingText.value = ""
             try {
+                beforePersist?.invoke()
+
                 var convId = _activeConversationId.value
                 val shouldPersist = currentSettings.chatHistoryEnabled
                 val isFirstTurn = existingMessages.isEmpty()
@@ -327,6 +370,8 @@ class NexaViewModel(
                 val effectivePrompt = rawText.ifBlank {
                     "Analyze the attached ${attachments.joinToString(", ") { it.name }}."
                 }
+                lastFailedPrompt = effectivePrompt
+                lastFailedAttachments = attachments
 
                 if (shouldPersist && convId == null) {
                     val created = repository.createConversation(
@@ -339,35 +384,37 @@ class NexaViewModel(
                     _activeConversationId.value = convId
                 }
 
-                val attNames = attachments.map { it.name }
-                val attPaths = attachments.map { it.localPath }
-                val storedUserText = buildString {
-                    append(effectivePrompt)
-                    val docs = attachments.filter { !it.isImage && !it.extractedText.isNullOrBlank() }
-                    if (docs.isNotEmpty()) {
-                        append("\n\n[Attached files: ${docs.joinToString { it.name }}]")
+                if (!reuseExistingLastUserMessage) {
+                    val attNames = attachments.map { it.name }
+                    val attPaths = attachments.map { it.localPath }
+                    val storedUserText = buildString {
+                        append(effectivePrompt)
+                        val docs = attachments.filter { !it.isImage && !it.extractedText.isNullOrBlank() }
+                        if (docs.isNotEmpty()) {
+                            append("\n\n[Attached files: ${docs.joinToString { it.name }}]")
+                        }
                     }
-                }
 
-                if (shouldPersist && convId != null) {
-                    repository.addMessage(
-                        conversationId = convId,
-                        role = "user",
-                        content = storedUserText,
-                        modelUsed = tier.name,
-                        attachmentNames = attNames,
-                        attachmentPaths = attPaths
-                    ).getOrThrow()
-                } else {
-                    _ephemeralMessages.update {
-                        it + ChatMessage(
-                            id = UUID.randomUUID().toString(),
+                    if (shouldPersist && convId != null) {
+                        repository.addMessage(
+                            conversationId = convId,
                             role = "user",
                             content = storedUserText,
                             modelUsed = tier.name,
                             attachmentNames = attNames,
                             attachmentPaths = attPaths
-                        )
+                        ).getOrThrow()
+                    } else {
+                        _ephemeralMessages.update {
+                            it + ChatMessage(
+                                id = UUID.randomUUID().toString(),
+                                role = "user",
+                                content = storedUserText,
+                                modelUsed = tier.name,
+                                attachmentNames = attNames,
+                                attachmentPaths = attPaths
+                            )
+                        }
                     }
                 }
 
@@ -379,6 +426,7 @@ class NexaViewModel(
                     settings = currentSettings,
                     assistant = assistant,
                     memories = currentMemories,
+                    onResetStream = { _streamingText.value = "" },
                     onChunk = { partial ->
                         _streamingText.value = partial
                     }
@@ -389,6 +437,9 @@ class NexaViewModel(
                     _chatError.value = "The assistant returned an empty response. Please try again."
                     return@launch
                 }
+
+                lastFailedPrompt = null
+                lastFailedAttachments = emptyList()
 
                 val enrichment = aiService.generatePostTurnEnrichment(
                     userPrompt = effectivePrompt,
@@ -433,12 +484,18 @@ class NexaViewModel(
                 repository.incrementUsage(messagesDelta = 1L)
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "Chat generation timed out", e)
-                _chatError.value = "Request timed out. Check your connection and tap Retry."
+                _chatError.value = NexaAiService.formatAiError(
+                    e,
+                    "Request timed out. Check your connection and tap Retry."
+                )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Chat generation failed", e)
-                _chatError.value = e.localizedMessage ?: "Failed to get a response from Nexa."
+                _chatError.value = NexaAiService.formatAiError(
+                    e,
+                    "Failed to get a response from Nexa."
+                )
             } finally {
                 _isGenerating.value = false
                 _streamingText.value = ""
@@ -460,16 +517,24 @@ class NexaViewModel(
         val lastUserIdx = messages.indexOfLast { it.role == "user" }
         if (lastUserIdx < 0) return
 
-        viewModelScope.launch {
-            val convId = _activeConversationId.value
-            val toDelete = messages.subList(lastUserIdx, messages.size)
-            if (convId != null) {
-                toDelete.forEach { repository.deleteMessage(convId, it.id) }
-            } else {
-                _ephemeralMessages.value = messages.subList(0, lastUserIdx)
+        val convId = _activeConversationId.value
+        val historyBefore = messages.subList(0, lastUserIdx).toList()
+        val toDelete = messages.subList(lastUserIdx, messages.size).toList()
+        _chatError.value = null
+
+        launchGeneration(
+            rawText = trimmed,
+            attachments = emptyList(),
+            existingMessages = historyBefore,
+            reuseExistingLastUserMessage = false,
+            beforePersist = {
+                if (convId != null) {
+                    toDelete.forEach { repository.deleteMessage(convId, it.id) }
+                } else {
+                    _ephemeralMessages.value = historyBefore
+                }
             }
-            sendMessage(overridePrompt = trimmed)
-        }
+        )
     }
 
     fun regenerateFromMessage(modelMessage: ChatMessage) {
@@ -479,16 +544,24 @@ class NexaViewModel(
         if (idx <= 0) return
         val precedingUser = messages.subList(0, idx).lastOrNull { it.role == "user" } ?: return
 
-        viewModelScope.launch {
-            val convId = _activeConversationId.value
-            val toDelete = messages.subList(idx - 1, messages.size)
-            if (convId != null) {
-                toDelete.forEach { repository.deleteMessage(convId, it.id) }
-            } else {
-                _ephemeralMessages.value = messages.subList(0, idx - 1)
+        val convId = _activeConversationId.value
+        val historyBefore = messages.subList(0, idx - 1).toList()
+        val toDelete = messages.subList(idx - 1, messages.size).toList()
+        _chatError.value = null
+
+        launchGeneration(
+            rawText = precedingUser.content,
+            attachments = emptyList(),
+            existingMessages = historyBefore,
+            reuseExistingLastUserMessage = false,
+            beforePersist = {
+                if (convId != null) {
+                    toDelete.forEach { repository.deleteMessage(convId, it.id) }
+                } else {
+                    _ephemeralMessages.value = historyBefore
+                }
             }
-            sendMessage(overridePrompt = precedingUser.content)
-        }
+        )
     }
 
     fun setMessageFeedback(message: ChatMessage, feedback: FeedbackState) {
@@ -572,7 +645,10 @@ class NexaViewModel(
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Live turn failed", e)
-                val msg = "I had trouble connecting just now. Please try speaking again."
+                val msg = NexaAiService.formatAiError(
+                    e,
+                    "I had trouble connecting just now. Please try speaking again."
+                )
                 _liveTurns.update { it + LiveTurn(role = "model", text = msg) }
                 onReplyReady(msg)
             } finally {
@@ -676,7 +752,9 @@ class NexaViewModel(
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Image generation failed", e)
-                _imageStudioState.value = UiState.Error(e.localizedMessage ?: "Image generation failed.")
+                _imageStudioState.value = UiState.Error(
+                    NexaAiService.formatAiError(e, "Image generation failed.")
+                )
             }
         }
     }
@@ -703,7 +781,9 @@ class NexaViewModel(
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Study generation failed", e)
-                _studyState.value = UiState.Error(e.localizedMessage ?: "Failed to generate study tools.")
+                _studyState.value = UiState.Error(
+                    NexaAiService.formatAiError(e, "Failed to generate study tools.")
+                )
             }
         }
     }

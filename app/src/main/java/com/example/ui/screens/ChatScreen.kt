@@ -148,10 +148,11 @@ fun ChatScreen(
 
     val listState = rememberLazyListState()
 
-    LaunchedEffect(messages.size, streamingText) {
-        if (messages.isNotEmpty() || streamingText.isNotEmpty()) {
-            val target = (messages.size + if (streamingText.isNotEmpty() || isGenerating) 1 else 0 - 1).coerceAtLeast(0)
-            listState.animateScrollToItem(target)
+    LaunchedEffect(messages.size, streamingText, isGenerating, chatError) {
+        val extraItems = (if (isGenerating) 1 else 0) + (if (chatError != null) 1 else 0)
+        val totalItems = messages.size + extraItems
+        if (totalItems > 0) {
+            listState.animateScrollToItem((totalItems - 1).coerceAtLeast(0))
         }
     }
 
@@ -506,11 +507,7 @@ fun ChatScreen(
                                         modifier = Modifier.weight(1f)
                                     )
                                     TextButton(onClick = {
-                                        val lastUser = messages.lastOrNull { it.role == "user" }
-                                        viewModel.dismissChatError()
-                                        if (lastUser != null) {
-                                            viewModel.sendMessage(overridePrompt = lastUser.content)
-                                        }
+                                        viewModel.retryLastMessage()
                                     }) {
                                         Text("Retry")
                                     }

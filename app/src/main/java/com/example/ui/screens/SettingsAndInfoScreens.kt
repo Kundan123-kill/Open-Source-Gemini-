@@ -35,6 +35,7 @@ import androidx.compose.material.icons.outlined.Psychology
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -106,6 +107,7 @@ fun SettingsScreen(
     var confirmDeleteAllChats by remember { mutableStateOf(false) }
     var confirmDeleteAllData by remember { mutableStateOf(false) }
     var authError by remember { mutableStateOf<String?>(null) }
+    var isSigningIn by remember { mutableStateOf(false) }
 
     val languages = listOf("English", "Hindi", "Spanish", "French", "German", "Japanese")
 
@@ -162,18 +164,41 @@ fun SettingsScreen(
                         Button(
                             onClick = {
                                 authError = null
+                                isSigningIn = true
                                 onGoogleSignInClicked(
                                     context = context,
                                     credentialManager = credentialManager,
-                                    onAuthSuccess = onGoogleSignInSuccess,
-                                    onAuthError = { authError = it },
-                                    scope = scope
+                                    onAuthSuccess = {
+                                        isSigningIn = false
+                                        onGoogleSignInSuccess()
+                                    },
+                                    onAuthError = { msg ->
+                                        isSigningIn = false
+                                        authError = msg
+                                    },
+                                    scope = scope,
+                                    onAuthCancelled = {
+                                        isSigningIn = false
+                                    }
                                 )
                             },
+                            enabled = !isSigningIn,
                             shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("settings_google_sign_in_button")
                         ) {
-                            Text("Sign in with Google to sync")
+                            if (isSigningIn) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                    strokeWidth = 2.dp
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Signing in...")
+                            } else {
+                                Text("Sign in with Google to sync")
+                            }
                         }
                     } else {
                         Text(

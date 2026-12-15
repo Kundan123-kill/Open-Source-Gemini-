@@ -1,5 +1,6 @@
 package com.example
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -13,6 +14,7 @@ import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -20,6 +22,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -65,6 +68,12 @@ class MainActivity : ComponentActivity() {
             NexaRootApp()
         }
     }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        configureAppCheck(this, intent)
+    }
 }
 
 @Composable
@@ -72,7 +81,9 @@ private fun NexaRootApp() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val guestPrefs = remember(context) { GuestPreferencesStore(context.applicationContext) }
-    val isGuestActive by guestPrefs.isGuestActive.collectAsStateWithLifecycle(initialValue = false)
+    val isGuestActiveState by produceState<Boolean?>(initialValue = null, guestPrefs) {
+        guestPrefs.isGuestActive.collect { value = it }
+    }
 
     var currentUser by remember { mutableStateOf(Firebase.auth.currentUser) }
     DisposableEffect(Unit) {
@@ -83,9 +94,16 @@ private fun NexaRootApp() {
         onDispose { Firebase.auth.removeAuthStateListener(listener) }
     }
 
+    // Always clear guest flag once a Google-authenticated user is active (survives child unmount).
+    LaunchedEffect(currentUser?.uid) {
+        if (currentUser != null) {
+            guestPrefs.setGuestActive(false)
+        }
+    }
+
     val credentialManager = remember(context) { CredentialManager.create(context) }
-    LaunchedEffect(Unit) {
-        if (!isGuestActive && Firebase.auth.currentUser == null) {
+    LaunchedEffect(isGuestActiveState) {
+        if (isGuestActiveState == false && Firebase.auth.currentUser == null) {
             attemptAutoSignIn(
                 context = context,
                 credentialManager = credentialManager,
@@ -115,7 +133,15 @@ private fun NexaRootApp() {
                 )
             }
         }
-        isGuestActive -> {
+        isGuestActiveState == null -> {
+            NexaTheme {
+                Surface(
+                    modifier = Modifier.fillMaxSize(),
+                    color = MaterialTheme.colorScheme.background
+                ) {}
+            }
+        }
+        isGuestActiveState == true -> {
             key("guest") {
                 NexaAuthenticatedShell(
                     userId = null,

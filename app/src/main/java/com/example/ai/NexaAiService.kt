@@ -32,14 +32,19 @@ import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 
 private const val TAG = "NexaAiService"
 private const val PRIMARY_TIMEOUT_MS = 25_000L
 private const val FALLBACK_TIMEOUT_MS = 35_000L
 private const val IMAGE_TIMEOUT_MS = 60_000L
+private const val RATE_LIMIT_BACKOFF_MS = 1_200L
 
 private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
 private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
@@ -213,49 +218,41 @@ class NexaAiService {
         settings: UserSettings,
         assistant: Assistant?,
         memories: List<MemoryItem>,
+        onResetStream: () -> Unit = {},
         onChunk: (String) -> Unit
     ): Pair<String, String> {
         val systemPrompt = buildSystemInstruction(settings, assistant, memories, isLiveVoice = false)
         val historyContents = buildHistoryContents(historyMessages)
         val userContent = buildMultimodalContent(userPrompt, attachments)
 
-        val primaryName = if (modelTier == ModelTier.THINKING) "gemini-4-hydrogen" else "gemini-3.5-flash-lite"
-        val primaryLevel = if (modelTier == ModelTier.THINKING) ThinkingLevel.LOW else ThinkingLevel.MINIMAL
+        val (primaryName, primaryLevel, fallbackName, fallbackLevel) = if (modelTier == ModelTier.THINKING) {
+            listOf("gemini-4-hydrogen", ThinkingLevel.LOW, "gemini-3.5-flash-lite", ThinkingLevel.MINIMAL)
+        } else {
+            listOf("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, "gemini-3.8-flash", ThinkingLevel.LOW)
+        }
 
-        val primary = buildChatModel(primaryName, primaryLevel, systemPrompt)
-        val fallback = buildChatModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, systemPrompt)
+        val primary = buildChatModel(primaryName as String, primaryLevel as ThinkingLevel, systemPrompt)
+        val fallback = buildChatModel(fallbackName as String, fallbackLevel as ThinkingLevel, systemPrompt)
 
         var usedModel = primaryName
-        val fullText = if (modelTier == ModelTier.THINKING) {
-            runWithFallback(
-                primary = primary,
-                fallback = fallback,
-                onUsingFallback = { usedModel = "gemini-3.5-flash-lite" }
-            ) { model ->
-                val chat = model.startChat(history = historyContents)
-                val acc = StringBuilder()
-                chat.sendMessageStream(userContent).collect { chunk ->
-                    val delta = chunk.text
-                    if (!delta.isNullOrEmpty()) {
-                        acc.append(delta)
-                        onChunk(acc.toString())
-                    }
-                }
-                acc.toString()
+        val fullText = runWithFallback(
+            primary = primary,
+            fallback = fallback,
+            onUsingFallback = {
+                usedModel = fallbackName
+                onResetStream()
             }
-        } else {
-            withTimeout(FALLBACK_TIMEOUT_MS) {
-                val chat = primary.startChat(history = historyContents)
-                val acc = StringBuilder()
-                chat.sendMessageStream(userContent).collect { chunk ->
-                    val delta = chunk.text
-                    if (!delta.isNullOrEmpty()) {
-                        acc.append(delta)
-                        onChunk(acc.toString())
-                    }
+        ) { model ->
+            val chat = model.startChat(history = historyContents)
+            val acc = StringBuilder()
+            chat.sendMessageStream(userContent).collect { chunk ->
+                val delta = chunk.text
+                if (!delta.isNullOrEmpty()) {
+                    acc.append(delta)
+                    onChunk(acc.toString())
                 }
-                acc.toString()
             }
+            acc.toString()
         }
         return fullText to usedModel
     }
@@ -270,6 +267,7 @@ class NexaAiService {
     ): String {
         val systemPrompt = buildSystemInstruction(settings, assistant, memories, isLiveVoice = true)
         val primary = buildChatModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, systemPrompt)
+        val fallback = buildChatModel("gemini-3.8-flash", ThinkingLevel.LOW, systemPrompt)
         val historyContents = buildHistoryContents(historyMessages.takeLast(12))
         val userContent = content("user") {
             if (cameraFrame != null) {
@@ -277,8 +275,11 @@ class NexaAiService {
             }
             text(spokenPrompt)
         }
-        return withTimeout(PRIMARY_TIMEOUT_MS) {
-            val chat = primary.startChat(history = historyContents)
+        return runWithFallback(
+            primary = primary,
+            fallback = fallback
+        ) { model ->
+            val chat = model.startChat(history = historyContents)
             val response = chat.sendMessage(userContent)
             response.text.orEmpty().trim()
         }
@@ -451,13 +452,30 @@ class NexaAiService {
         )
     }
 
-    private fun buildHistoryContents(messages: List<ChatMessage>): List<Content> =
-        messages.takeLast(24).map { msg ->
+    private fun buildHistoryContents(messages: List<ChatMessage>): List<Content> {
+        val normalized = mutableListOf<Pair<String, String>>()
+        for (msg in messages.takeLast(24)) {
             val role = if (msg.role == "model") "model" else "user"
-            content(role) {
-                text(msg.content.ifBlank { "[Attachment]" })
+            val text = msg.content.ifBlank { "[Attachment]" }
+            if (normalized.isEmpty() && role == "model") {
+                // Gemini chat history must start with a user turn.
+                continue
+            }
+            val last = normalized.lastOrNull()
+            if (last != null && last.first == role) {
+                normalized[normalized.lastIndex] = role to "${last.second}\n\n$text"
+            } else {
+                normalized.add(role to text)
             }
         }
+        // Remove trailing unanswered user turn so the upcoming sendMessageStream starts cleanly.
+        if (normalized.lastOrNull()?.first == "user") {
+            normalized.removeAt(normalized.lastIndex)
+        }
+        return normalized.map { (role, text) ->
+            content(role) { text(text) }
+        }
+    }
 
     private fun buildMultimodalContent(
         userPrompt: String,
@@ -483,13 +501,23 @@ class NexaAiService {
         text(combined.ifBlank { "Please describe or analyze the attached items." })
     }
 
+    private fun isRateLimitError(e: Exception): Boolean {
+        if (e is QuotaExceededException) return true
+        val message = e.message.orEmpty().lowercase()
+        return "429" in message ||
+            "resource_exhausted" in message ||
+            "resource exhausted" in message ||
+            "rate limit" in message ||
+            "too many requests" in message
+    }
+
     private fun isTransientAiFailure(e: Exception): Boolean {
         if (e is RequestTimeoutException || e is QuotaExceededException) {
             return true
         }
         if (e is ServerException) {
             val message = e.message.orEmpty().lowercase()
-            if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
+            if ("app check" in message || "appcheck" in message || "attestation" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
                 return false
             }
             return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
@@ -516,8 +544,50 @@ class NexaAiService {
                 throw e
             }
             Log.w(TAG, "Primary model hit transient error; falling back", e)
+            if (isRateLimitError(e)) {
+                delay(RATE_LIMIT_BACKOFF_MS)
+            }
         }
         onUsingFallback()
         return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
+    }
+
+    companion object {
+        fun formatAiError(error: Throwable, fallback: String): String {
+            val chain = generateSequence(error) { it.cause }.toList()
+            val combinedMessage = chain.mapNotNull { it.message }.joinToString(" | ")
+            val lower = combinedMessage.lowercase()
+
+            if ("app check" in lower || "appcheck" in lower || "attestation" in lower || Regex("\\b403\\b").containsMatchIn(lower)) {
+                val detail = error.localizedMessage?.takeIf { it.isNotBlank() } ?: "HTTP 403"
+                return "Firebase App Check verification failed ($detail). If running a debug APK outside AI Studio, add the device's App Check debug token from Logcat in Firebase Console > App Check, or test a Release build."
+            }
+            if (chain.any { it is QuotaExceededException } ||
+                Regex("\\b429\\b").containsMatchIn(lower) ||
+                "resource_exhausted" in lower ||
+                "resource exhausted" in lower ||
+                "rate limit" in lower ||
+                "too many requests" in lower ||
+                "quota" in lower
+            ) {
+                return "Gemini free-tier rate limit or quota reached. Please wait a few seconds and tap Retry."
+            }
+            if ("billing" in lower || "blaze" in lower) {
+                return "This Gemini feature requires the Firebase Blaze (pay-as-you-go) plan on your Firebase project."
+            }
+            if (error is TimeoutCancellationException ||
+                chain.any { it is RequestTimeoutException || it is SocketTimeoutException } ||
+                "deadline exceeded" in lower
+            ) {
+                return "Request timed out. Check your connection and tap Retry."
+            }
+            if (chain.any { it is UnknownHostException || it is ConnectException } ||
+                "unable to resolve host" in lower ||
+                "network" in lower
+            ) {
+                return "Network connection error. Check your internet connection and try again."
+            }
+            return error.localizedMessage?.takeIf { it.isNotBlank() } ?: fallback
+        }
     }
 }
